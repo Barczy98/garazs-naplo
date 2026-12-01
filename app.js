@@ -1,5 +1,5 @@
 "use strict";
-const APP_VERSION = "2.9.3";
+const APP_VERSION = "2.10.0";
 const CFG = window.APP_CONFIG || { platform: "ios", storageKey: "garazs-naplo-v1", vaultDb: "garazs-iratok" };
 const ANDROID = CFG.platform === "android";
 const KEY = CFG.storageKey;
@@ -285,7 +285,7 @@ function render() {
   let h = "";
   if (BROKEN && tab !== "vault") h = renderBroken();
   else if (tab === "settings") h = renderSettings();
-  else if (tab === "vault") h = Vault.html();
+  else if (tab === "vault") h = (c ? `<div class="topbar"><span></span>${carPill(c)}<button class="circ" data-act="settings" aria-label="Beállítások"><svg viewBox="0 0 24 24">${ICONS.settings}</svg></button></div>` : "") + Vault.html();
   else if (!c) h = renderWelcome();
   else {
     const list = items(c);
@@ -834,8 +834,11 @@ function carForm(c) {
     },
     isNew ? "" : `<button type="button" class="btn danger" data-delcar>Autó törlése</button>`);
   const del = form.querySelector("[data-delcar]");
-  if (del) del.onclick = () => confirmIn(form, `Biztosan törlöd: <b>${esc(c.name)}</b>? Minden lejárata és szervizbejegyzése is törlődik.`, () => {
+  const heir = S.cars.find(x => x.id !== c.id);
+  const vaultNote = Vault.isSetUp() ? (heir ? ` Az Iratok mappában lévő iratai nem törlődnek, átkerülnek ide: ${esc(heir.plate || heir.name)}.` : " Az Iratok mappában lévő iratai nem törlődnek.") : "";
+  if (del) del.onclick = () => confirmIn(form, `Biztosan törlöd: <b>${esc(c.name)}</b>? Minden lejárata és szervizbejegyzése is törlődik.${vaultNote}`, () => {
     S.cars = S.cars.filter(x => x.id !== c.id); S.sel = S.cars[0]?.id ?? null; tab = "home";
+    setTimeout(() => Vault.refresh(), 0);
   });
 }
 
@@ -1374,7 +1377,7 @@ document.addEventListener("click", e => {
   if (b.hasAttribute("data-close")) { closeSheet(); return; }
   if (b.closest("#sheet")) return; // a lapok saját gombjai
   const c = car();
-  if (b.dataset.car) { S.sel = b.dataset.car; if (tab === "settings" || tab === "vault") tab = "home"; save(); render(); setTimeout(maybeAskKm, 300); return; }
+  if (b.dataset.car) { S.sel = b.dataset.car; if (tab === "settings") tab = "home"; save(); render(); setTimeout(maybeAskKm, 300); return; }
   if (b.dataset.tab && !b.dataset.lv) {
     // a Face ID-nak közvetlenül a koppintásból kell indulnia
     if (b.dataset.tab === "vault" && Vault.hasFace() && !Vault.isOpen()) Vault.unlockFace();

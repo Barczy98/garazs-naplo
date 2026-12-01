@@ -102,12 +102,28 @@ const Vault = (() => {
     await loadList(); touch(); render();
     if (pendingCb) { const cb = pendingCb; pendingCb = null; cb(); }
   }
+  // autónként külön iratok (2.10): a titkosított adatokban `car` = az autó azonosítója
+  const carIds = () => (typeof S !== "undefined" && S && Array.isArray(S.cars) ? S.cars.map(c => c.id) : []);
+  const curCar = () => (typeof car === "function" ? car() : null);
+  const mine = () => { const c = curCar(); return c ? files.filter(f => f.car === c.id) : files; };
+  const metaOf = f => ({ name: f.name, type: f.type, size: f.size, car: f.car });
+  async function saveMeta(f) {
+    const r = await getFile(f.id);
+    const em = await encrypt(master, enc.encode(JSON.stringify(metaOf(f))));
+    r.miv = em.iv; r.mct = em.ct; await putFile(r);
+  }
   async function loadList() {
     const recs = await allFiles();
-    const list = [];
+    const list = [], ids = carIds();
     for (const r of recs) {
       try {
         const m = JSON.parse(dec.decode(await decrypt(master, r.miv, r.mct)));
+        // a 2.10 előtti iratok és egy törölt autó iratai az első autóhoz kerülnek (onnan áthelyezhetők)
+        if (ids.length && !ids.includes(m.car)) {
+          m.car = ids[0];
+          const em = await encrypt(master, enc.encode(JSON.stringify(m)));
+          r.miv = em.iv; r.mct = em.ct; await putFile(r);
+        }
         let thumbUrl = "";
         if (r.thumb) thumbUrl = URL.createObjectURL(new Blob([await decrypt(master, r.tiv, r.thumb)], { type: "image/jpeg" }));
         list.push({ id: r.id, created: r.created, ...m, thumbUrl });
@@ -319,7 +335,7 @@ const Vault = (() => {
           try { thumb = await (await pdfThumb(data)).arrayBuffer(); } catch (e) { thumb = null; }
         }
         const name = file.name.replace(/\.(jpe?g|png|heic|heif|webp|pdf)$/i, "") || "Irat";
-        const m = { name, type, size: data.byteLength };
+        const m = { name, type, size: data.byteLength, car: curCar()?.id };
         const em = await encrypt(master, enc.encode(JSON.stringify(m)));
         const ed = await encrypt(master, data);
         const et = thumb ? await encrypt(master, thumb) : null;
@@ -362,12 +378,21 @@ const Vault = (() => {
     else toast("A megosztás ezen az eszközön nem érhető el.");
   }
   function renameFile(f, after) {
-    sheet(`<h2>Átnevezés</h2>${field("vname", "Megnevezés", `required value="${esc(f.name)}"`)}`, async fd => {
-      const name = fd.vname.trim() || f.name;
-      if (name === f.name) return;
-      const r = await getFile(f.id);
-      const em = await encrypt(master, enc.encode(JSON.stringify({ name, type: f.type, size: f.size })));
-      r.miv = em.iv; r.mct = em.ct; await putFile(r); f.name = name;
+    const cars = typeof S !== "undefined" ? S.cars : [];
+    const carSel = cars.length > 1 ? `<label class="field"><span class="label">Melyik autó irata</span><select name="vcar">${cars.map(c =>
+      `<option value="${c.id}"${c.id === f.car ? " selected" : ""}>${esc(c.plate || c.name)} · ${esc(c.name)}</option>`).join("")}</select></label>` : "";
+    sheet(`<h2>${carSel ? "Átnevezés, áthelyezés" : "Átnevezés"}</h2>${field("vname", "Megnevezés", `required value="${esc(f.name)}"`)}${carSel}`, async fd => {
+      const name = fd.vname.trim() || f.name, to = fd.vcar || f.car;
+      if (name === f.name && to === f.car) return;
+      const moved = to !== f.car;
+      f.name = name; f.car = to;
+      await saveMeta(f);
+      if (moved) {   // másik autóhoz került: itt már nem látszik
+        closeViewer(); render();
+        const c = cars.find(x => x.id === to);
+        toast(`Áthelyezve: ${c ? c.plate || c.name : "másik autó"}.`);
+        return;
+      }
       render(); if (after) after(name);
     });
     setTimeout(() => { const i = document.getElementById("f-vname"); if (i) { i.focus(); i.select(); } }, 50);
@@ -572,11 +597,12 @@ const Vault = (() => {
     if (!isCode()) h += `<button class="vtip" data-v="pin">${svg("lock")}<span><b>Cseréld a 4 jegyű PIN-kódot jelkódra</b><small>4 számjegy gyorsan kipróbálható, ha a mentésed illetéktelen kézbe kerül. A jelkód legalább 8 karakter, betűvel.</small></span></button>`;
     if (!hasFace() && faceSupported()) h += `<button class="vtip" data-v="faceon">${svg(AND ? "finger" : "face")}<span><b>Kapcsold be ${W.acc}</b><small>Így a mappa magától nyílik, nem kell ${K().acc} beírni.</small></span></button>`;
     h += `<label class="vadd"><input type="file" id="vfile" accept="image/*,application/pdf" multiple hidden>${svg("plus")}<span><b>Fájl hozzáadása</b><small>Fotó, kép vagy PDF</small></span></label>`;
-    h += files.length ? `<div class="rows vlist">${files.map(f => `<button class="vrow" data-vf="${f.id}">
+    const list = mine();
+    h += list.length ? `<div class="rows vlist">${list.map(f => `<button class="vrow" data-vf="${f.id}">
         <span class="vth">${f.thumbUrl ? `<img src="${f.thumbUrl}" alt="">` : `<span class="vpdf">PDF</span>`}</span>
         <span class="vtx"><b>${esc(f.name)}</b><small class="num">${f.type === "application/pdf" ? "PDF" : "Kép"}, ${mb(f.size)}, ${fmtDate(iso(new Date(f.created)))}</small></span>
         ${svg("chev", "vchev")}</button>`).join("")}</div>`
-      : `<p class="hint vempty">Még nincs irat. Kezdd a jogosítvánnyal vagy az RCA kötvénnyel.</p>`;
+      : `<p class="hint vempty">${files.length ? "Ennél az autónál még nincs irat." : "Még nincs irat."} Kezdd a jogosítvánnyal vagy az RCA kötvénnyel.</p>`;
     h += `<div class="vfoot">${hasFace() ? `<span>${W.Name} bekapcsolva</span><button class="link" data-v="faceoff">Kikapcsolás</button>` : ""}
       <button class="link" data-v="pin">${isCode() ? "Jelkód módosítása" : "PIN-kód cseréje jelkódra"}</button></div>`;
     return h;
@@ -681,11 +707,12 @@ const Vault = (() => {
   // irat kiválasztása (vagy új feltöltése) a mappából
   function pick(cb) {
     ensureOpen(() => {
+      const list = mine();
       const form = sheet(`<h2>Irat csatolása</h2>
-        ${files.length ? `<div class="rows vlist">${files.map(f => `<button type="button" class="vrow" data-pick="${f.id}">
+        ${list.length ? `<div class="rows vlist">${list.map(f => `<button type="button" class="vrow" data-pick="${f.id}">
           <span class="vth">${f.thumbUrl ? `<img src="${f.thumbUrl}" alt="">` : `<span class="vpdf">PDF</span>`}</span>
           <span class="vtx"><b>${esc(f.name)}</b><small class="num">${f.type === "application/pdf" ? "PDF" : "Kép"}, ${mb(f.size)}</small></span></button>`).join("")}</div>`
-          : `<p class="hint">Az Iratok mappa még üres. Tölts fel egy fotót vagy PDF-et.</p>`}`, null,
+          : `<p class="hint">${files.length ? "Ennél az autónál még nincs irat az Iratok mappában." : "Az Iratok mappa még üres."} Tölts fel egy fotót vagy PDF-et.</p>`}`, null,
         `<label class="btn ghost">Új fájl feltöltése<input type="file" id="pickfile" accept="image/*,application/pdf" hidden></label>`);
       form.querySelectorAll("[data-pick]").forEach(b => b.onclick = () => { closeSheet(); cb(b.dataset.pick); });
       form.querySelector("#pickfile").onchange = async e => {
@@ -705,5 +732,8 @@ const Vault = (() => {
   }
   const fileName = id => (master && files.find(f => f.id === id)?.name) || "";
 
-  return { init, html, unlockFace, hasFace, isOpen, isSetUp, isCode, exportData, importData, checkData, clear, pick, openFile, fileName };
+  // autó törlése után: ha nyitva van a mappa, az iratai rögtön átkerülnek
+  const refresh = async () => { if (master) { await loadList(); render(); } };
+
+  return { init, html, unlockFace, hasFace, isOpen, isSetUp, isCode, exportData, importData, checkData, clear, pick, openFile, fileName, refresh };
 })();

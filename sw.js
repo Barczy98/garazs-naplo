@@ -1,7 +1,7 @@
 // Offline működés: az app fájljait a telefon eltárolja.
 // Új verzió kiadásakor a CACHE nevét növelni kell.
 const PREFIX = "garazs-" + new URL(self.registration.scope).pathname.replace(/[^a-z0-9]/gi, "") + "-";
-const CACHE = PREFIX + "v2.9.3";
+const CACHE = PREFIX + "v2.10.0";
 // A nagy, nem változó könyvtárak (lib/: pdf.js, Tesseract) külön tárban vannak, ami a kiadások között is megmarad.
 // Ha egy könyvtár fájlja egyszer mégis változik, ezt a nevet kell növelni.
 const LIB = PREFIX + "lib-1";
