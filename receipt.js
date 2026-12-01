@@ -1,6 +1,6 @@
 "use strict";
 /* Szövegfelismerés a telefonon (Tesseract, internet nélkül is, első használat után). A kép nem megy el sehova.
-   - scan(): tankolási blokk → liter, egységár, fizetett összeg, dátum, benzinkút
+   - scan(): tankolási blokk → liter, egységár, fizetett összeg, dátum, benzinkút, (céges kártyánál) km és „fedezve”
    - odometer(): műszerfal fotó → km-óra állás */
 const Receipt = (() => {
   let ready = null;
@@ -89,49 +89,89 @@ const Receipt = (() => {
 
   const num = s => s == null ? null : Number(String(s).replace(/\s/g, "").replace(",", "."));
   const BRANDS = [["ROMPETROL", "Rompetrol"], ["PETROM", "Petrom"], ["OMV", "OMV"], ["MOL", "MOL"], ["LUKOIL", "Lukoil"], ["SOCAR", "Socar"], ["GAZPROM", "Gazprom"], ["AVIA", "Avia"]];
+  const NOT_CITY = /^(STR|STRADA|SOS|SOSEAUA|NR|JUD|BIHOR|CALEA|BD|BLD|BULEVARDUL|COD|FISCAL)$/;
+  const cityName = s => s.trim().toLowerCase().replace(/(^|[\s-])\S/g, c => c.toUpperCase());
+  const near = (a, b, t = 0.06) => Math.abs(a - b) <= t;
+  const r2 = x => Math.round(x * 100) / 100;
 
-  // a felismert szövegből a tankolás adatai
+  // a felismert szövegből a tankolás adatai (több benzinkút blokkjára hangolva: Rompetrol, Socar, MOL)
   function parse(raw) {
     const text = raw.toUpperCase().replace(/[‚’`]/g, ",");
     const lines = text.split(/\n+/).map(l => l.trim()).filter(Boolean);
     const out = { text: raw };
-    // „4.6002 L X 10.88= 50.05” → liter, egységár, összeg
-    const m = text.match(/(\d{1,3}[.,]\d{1,4})\s*(?:L|LT|LITRI)\b\.?\s*[X×*]\s*(\d{1,2}[.,]\d{1,3})\s*=?\s*(\d{1,4}[.,]\d{2})/);
-    if (m) { out.liters = num(m[1]); out.price = num(m[2]); out.amount = num(m[3]); }
-    else {
-      // ha a liter elmosódott: „X 10.88= 50.05” → egységár és összeg
-      const pm = text.match(/[X×*]\s*(\d{1,2}[.,]\d{2,3})\s*=\s*(\d{1,4}[.,]\d{2})/);
-      if (pm) { out.price = num(pm[1]); out.amount = num(pm[2]); }
-      const l = text.match(/(\d{1,3}[.,]\d{1,4})\s*(?:L|LT|LITRI)\b/);
-      if (l) out.liters = num(l[1]);
-    }
-    const cands = [];
-    if (out.amount != null) cands.push(out.amount);
+    const AMT = String.raw`(\d{1,4}[.,]\s?\d{2})`;
+    // 1) tételsor: „4.6002 L X 10.88= 50.05”, „68,0398 LTR X 10,29 700,13” (liter elöl) vagy „10,34 X10,02 L 103,61” (egységár elöl, MOL)
+    const items = [];
+    for (const m of text.matchAll(new RegExp(String.raw`(\d{1,3}[.,]\d{1,4})\s*(?:LTR|LT|LITRI|L)\b\.?\s*[X×*]\s*(\d{1,2}[.,]\d{2,3})(?:[\s=]*${AMT})?`, "g")))
+      items.push({ l: num(m[1]), p: num(m[2]), a: m[3] ? num(m[3]) : null });
+    for (const m of text.matchAll(new RegExp(String.raw`(\d{1,2}[.,]\d{2,3})\s*[X×*]\s*(\d{1,3}[.,]\d{1,4})\s*(?:LTR|LT|LITRI|L|\|)(?![A-Z])(?:[^\d\n]*${AMT})?`, "g")))
+      items.push({ l: num(m[2]), p: num(m[1]), a: m[3] ? num(m[3]) : null });
+    // ha a liter elmosódott: „X 10.88= 50.05” → egységár és összeg
+    for (const m of text.matchAll(new RegExp(String.raw`[X×*]\s*(\d{1,2}[.,]\d{2,3})\s*=\s*${AMT}`, "g")))
+      items.push({ l: null, p: num(m[1]), a: num(m[2]) });
+    const sane = it => (it.l == null || (it.l >= 0.5 && it.l <= 250)) && it.p >= 3 && it.p <= 25;
+    const good = items.filter(sane);
+    const best = good.find(it => it.l && it.a && near(it.l * it.p, it.a)) || good.find(it => it.l) || good[0];
+    if (best) { out.liters = best.l ?? undefined; out.price = best.p; if (best.a != null) out.amount = best.a; }
+    if (out.liters == null) { const l = text.match(/(\d{1,3}[.,]\d{1,4})\s*(?:LTR|LT|LITRI|L)\b/); if (l) out.liters = num(l[1]); }
+    // 2) fizetett összeg: a tételsor, és a TOTAL / VALOARE / CARD (FLOTA) / NUMERAR sorok; a leggyakoribb nyer
+    const cands = good.filter(it => it.a != null).map(it => it.a);
+    const KEY = new RegExp(String.raw`\b(?:SUB)?TOTAL\b|\bVALOARE\b|\bCARD\b|\bNUMERAR\b|\bCASH\b`);
     for (const ln of lines) {
-      if (/TVA|TUA|REST/.test(ln)) continue;
-      const t = ln.match(/^(?:SUB)?TOTAL\b.*?(\d{1,5}[.,]\d{2})\s*$/) || ln.match(/^(?:CARD|NUMERAR|CASH)\b.*?(\d{1,5}[.,]\d{2})\s*$/);
+      if (/TVA|TUA|TAX|REST|COTA/.test(ln) || !KEY.test(ln)) continue;
+      const t = ln.slice(ln.search(KEY)).match(new RegExp(AMT));
       if (t) cands.push(num(t[1]));
     }
     if (cands.length) {
       const freq = {}; cands.forEach(v => freq[v] = (freq[v] || 0) + 1);
       out.total = +Object.entries(freq).sort((a2, b2) => b2[1] - a2[1] || cands.indexOf(+a2[0]) - cands.indexOf(+b2[0]))[0][0];
     }
-    // ha a liter × egységár nem egyezik az összeggel, a liter valószínűleg rossz: az összegből számoljuk
-    if (out.price && out.total && (!out.liters || Math.abs(out.liters * out.price - out.total) > 0.6)) {
-      out.liters = Math.round(out.total / out.price * 100) / 100;
-      out.litersGuessed = true;
+    // 3) ellenőrzés: liter × egységár = összeg. Ha egy jelölt egyezik a szorzattal, az a jó; ha egyik sem, a szorzatnak hiszünk
+    //    (a vékony betűs blokkokon a 0-t néha 6-nak vagy 8-nak olvassa: „163,61” a „103,61” helyett)
+    if (out.liters && out.price) {
+      const prod = r2(out.liters * out.price), hit = cands.find(v => near(v, prod));
+      if (hit != null) {
+        out.total = hit;
+        // egy tizedesjegy lemaradt a literből (37,599 a 37,5996 helyett): az összegből pontosítjuk
+        if (Math.abs(out.liters * out.price - hit) > 0.004) out.liters = Math.round(hit / out.price * 1e4) / 1e4;
+      }
+      else if (out.total == null || !near(out.total, prod)) {
+        // csak a liter elmosódott, az összeg több helyen is ugyanaz: a litert számoljuk újra
+        const sure = cands.filter(v => v === out.total).length >= 2;
+        if (sure) { out.liters = r2(out.total / out.price); out.litersGuessed = true; }
+        else { out.total = prod; out.totalGuessed = true; }
+      }
+    } else if (out.price && out.total) { out.liters = r2(out.total / out.price); out.litersGuessed = true; }
+    // 4) dátum: „DATA: 05-11-2026”, „01.12.2026”; a félreolvasott évet („2626”) javítjuk, csak az elmúlt egy év dátuma jó
+    const now = new Date(), y0 = now.getFullYear();
+    const dates = [];
+    for (const m of text.matchAll(/(?:DATA\w*\s*:?\s*)?\b(\d{2})[-./](\d{2})[-./](\d{4})\b/g)) {
+      let dd = +m[1], mm = +m[2], yy = +m[3];
+      if (yy < y0 - 1 || yy > y0) yy = +("20" + m[3].slice(2));
+      if (dd < 1 || dd > 31 || mm < 1 || mm > 12 || yy < y0 - 1 || yy > y0) continue;
+      const iso = `${yy}-${String(mm).padStart(2, "0")}-${String(dd).padStart(2, "0")}`;
+      const t = new Date(yy, mm - 1, dd);
+      if (t <= now && now - t < 400 * 864e5) dates.push(iso);
     }
-    // „DATA: 05-11-2026”
-    const d = text.match(/DATA\s*:?\s*(\d{2})[-./](\d{2})[-./](\d{4})/) || text.match(/\b(\d{2})[-./](\d{2})[-./](20\d{2})\b/);
-    if (d) {
-      const dd = +d[1], mm = +d[2], yy = +d[3];
-      if (dd >= 1 && dd <= 31 && mm >= 1 && mm <= 12) out.date = `${yy}-${String(mm).padStart(2, "0")}-${String(dd).padStart(2, "0")}`;
+    if (dates.length) out.date = dates[0];
+    // 5) km, ha a blokkon rajta van (céges kártyás blokkok: „KM: 515813”)
+    const km = text.match(/\bKM\s*[:.]?\s*(\d{4,7})\b/);
+    if (km) out.km = +km[1];
+    // 6) céges (flotta) kártya
+    // (a céges kártyás blokkon a rendszám és a km is rajta van, a sima bankkártyáson nincs)
+    if (/CARD\s*FLOT|\bFLOTA\b|\bFLEET\b/.test(text) || (/\bNR\.?\s*AUTO\b/.test(text) && /\bKM\s*[:.;]/.test(text))) out.fleet = true;
+    // 7) benzinkút: márka + település
+    // a hosszabb márkanevek elmosódott környezetben is („FSOCAR”), a rövidek (OMV, MOL, AVIA) csak önálló szóként
+    let brand = BRANDS.find(([k]) => k.length >= 5 ? text.includes(k) : new RegExp(`\\b${k}\\b`).test(text));
+    if (!brand && /\bS[O0]?C?AR\s+PETROLEUM/.test(text)) brand = ["SOCAR", "Socar"];
+    let city = "";
+    const cm = text.match(/PUNCT\s+DE\s+LUCRU\s+([A-ZĂÂÎȘȚŞŢ\- ]{3,30})/);
+    if (cm) city = cm[1];
+    else for (const re of [/\bMUN(?:ICIPIUL)?\.?\s+([A-Z]{3,})/, /\bORAS(?:UL)?\.?\s+([A-Z]{3,})/, /\bJUD\.?\s*[A-Z]+\s*,\s*([A-Z]{3,})/, /\bOPERATIUNE\s*:?\s*([A-Z]{3,})/, /\bSTATIE\s*:?\s*\d*\s+([A-Z]{3,})/]) {
+      const m = text.match(re); if (m && !NOT_CITY.test(m[1])) { city = m[1]; break; }
     }
-    // benzinkút: márka + település („PUNCT DE LUCRU ORADEA”)
-    const brand = BRANDS.find(([k]) => new RegExp(`\\b${k}\\b`).test(text));
-    const city = text.match(/PUNCT\s+DE\s+LUCRU\s+([A-ZĂÂÎȘȚŞŢ\- ]{3,30})/);
-    const cityName = city ? city[1].trim().toLowerCase().replace(/(^|[\s-])\S/g, c => c.toUpperCase()) : "";
-    if (brand || cityName) out.station = [brand ? brand[1] : "", cityName].filter(Boolean).join(" ");
+    const cn = city ? cityName(city) : "";
+    if (brand || cn) out.station = [brand ? brand[1] : "", cn].filter(Boolean).join(" ");
     return out;
   }
 
@@ -140,12 +180,60 @@ const Receipt = (() => {
     const w = await worker();
     if (onProgress) onProgress(1);
     await w.setParameters({ tessedit_pageseg_mode: "4", tessedit_char_whitelist: "" });
-    const a = (await w.recognize(await prepare(file))).data.text || "";
+    const cvA = await prepare(file);
+    const ra = (await w.recognize(cvA, {}, { blocks: true })).data;
+    const a = ra.text || "";
     if (onProgress) onProgress(2);
     await w.setParameters({ tessedit_pageseg_mode: "6" });
-    const b = (await w.recognize(await prepareWhole(file))).data.text || "";
-    return parse(a + "\n" + b);
+    const cvB = await prepareWhole(file);
+    const rb = (await w.recognize(cvB, {}, { blocks: true })).data;
+    const out = parse(a + "\n" + (rb.text || ""));
+    // céges kártyás blokkokon a km is rajta van („KM: 515813”), de a jobb oldali értéket a sima olvasás gyakran elveszíti:
+    // a „KM” felirat sorát külön, jobbra kivágva olvassuk el
+    if (out.km == null) {
+      for (const [cv, data] of [[cvA, ra], [cvB, rb]]) {
+        const km = await readRightOf(w, cv, data, /^KM[:.;]?$/);
+        if (km) { out.km = km; break; }
+      }
+    }
+    return out;
   }
+  // egy felirat (pl. „KM:”) melletti szám a sor jobb oldaláról. A sáv magasabb, mint a sor, mert a fotón a blokk gyakran ferde;
+  // a sávban a felirattal leginkább egy magasságban lévő 4–7 jegyű szám a jó.
+  async function readRightOf(w, cv, data, label) {
+    const words = [];
+    for (const bl of data.blocks || []) for (const pa of bl.paragraphs || []) for (const li of pa.lines || []) for (const wd of li.words || []) words.push(wd);
+    const lab = words.find(wd => label.test((wd.text || "").toUpperCase().trim()));
+    if (!lab) return null;
+    const bb = lab.bbox, h = bb.y1 - bb.y0, x = bb.x1 + h * 0.5, y = Math.max(0, bb.y0 - h * 1.6);
+    const cw = cv.width - x, ch = Math.min(cv.height - y, h * 4.2);
+    if (cw < h * 2 || ch <= 0) return null;
+    const k = 220 / ch, c = document.createElement("canvas");
+    c.width = Math.round(cw * k); c.height = 220;
+    const g = c.getContext("2d"); g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height);
+    g.drawImage(cv, x, y, cw, ch, 0, 0, c.width, c.height);
+    // fekete-fehér: a papíron kívüli sötét oszlopok (asztal) fehérek, a papíron a betűk feketék
+    const img = g.getImageData(0, 0, c.width, c.height), d = img.data, W = c.width, H = c.height;
+    const col = new Float32Array(W), all = [];
+    for (let i = 0; i < W * H; i++) { const v = d[i * 4]; col[i % W] += v / H; if (i % 7 === 0) all.push(v); }
+    all.sort((p1, p2) => p1 - p2);
+    const paper = all[Math.floor(all.length * 0.6)], thr = paper * 0.62;
+    for (let i = 0; i < W * H; i++) { const v = col[i % W] < paper * 0.55 ? 255 : d[i * 4] < thr ? 0 : 255; d[i * 4] = d[i * 4 + 1] = d[i * 4 + 2] = v; }
+    g.putImageData(img, 0, 0);
+    await w.setParameters({ tessedit_pageseg_mode: "11", tessedit_char_whitelist: "0123456789" });
+    const r = (await w.recognize(c, {}, { blocks: true })).data;
+    await w.setParameters({ tessedit_char_whitelist: "" });
+    const mid = ((bb.y0 + bb.y1) / 2 - y) * k;   // a felirat közepe a kivágásban
+    let best = null;
+    for (const bl of r.blocks || []) for (const pa of bl.paragraphs || []) for (const li of pa.lines || []) for (const wd of li.words || []) {
+      const t = (wd.text || "").replace(/\D/g, "");
+      if (!/^\d{4,7}$/.test(t)) continue;
+      const d = Math.abs((wd.bbox.y0 + wd.bbox.y1) / 2 - mid);
+      if (!best || d < best.d) best = { d, n: +t };
+    }
+    return best && best.d < 110 ? best.n : null;
+  }
+
 
   /* ---------- km-óra a műszerfalról ---------- */
   // A kijelzőn sötét alapon világító számjegysorokat keresünk: világos foltok, számjegy méretűek,

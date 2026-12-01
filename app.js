@@ -1,5 +1,5 @@
 "use strict";
-const APP_VERSION = "2.10.0";
+const APP_VERSION = "2.10.1";
 const CFG = window.APP_CONFIG || { platform: "ios", storageKey: "garazs-naplo-v1", vaultDb: "garazs-iratok" };
 const ANDROID = CFG.platform === "android";
 const KEY = CFG.storageKey;
@@ -622,10 +622,18 @@ function wireScan(form) {
       set("liters", r.liters != null ? String(r.liters) : null);
       set("cost", r.total != null ? String(r.total) : null);
       set("station", r.station);
+      set("km", r.km != null ? String(r.km) : null);   // céges kártyás blokkon rajta van
+      const cov = form.querySelector("#f-covered");
+      if (r.fleet && cov && !cov.checked) cov.checked = true;   // céges (flotta) kártya: nem a saját költség
       const got = ["liters", "total", "date", "station"].filter(k => r[k] != null).length;
       if (!got) { msg("Nem sikerült kiolvasni. Próbáld újra közelebbről, jó fényben, egyenesen.", "err"); return; }
-      msg(r.litersGuessed ? "Kitöltve. A litert az összegből számoltam, nézd át!" : "Kitöltve, nézd át az adatokat. A km-t írd be, vagy fotózd le a km-órát.", "ok");
-      const km = form.querySelector("#f-km"); km.focus(); km.select && km.select();
+      const notes = [];
+      if (r.litersGuessed) notes.push("A litert az összegből számoltam.");
+      if (r.totalGuessed) notes.push("Az összeget a liter × egységár adja.");
+      if (r.fleet) notes.push("Céges kártya: bekapcsoltam a „Céges kártyával fizettem” kapcsolót.");
+      notes.push(r.km != null ? "A km is a blokkról jött." : "A km-t írd be, vagy fotózd le a km-órát.");
+      msg(`Kitöltve, nézd át. ${notes.join(" ")}`, r.litersGuessed || r.totalGuessed ? "err" : "ok");
+      if (r.km == null) { const km = form.querySelector("#f-km"); km.focus(); km.select && km.select(); }
     } catch (e) {
       msg(navigator.onLine ? "Hiba történt az olvasáskor. Próbáld újra." : "Az első használathoz internet kell (a felismerő letöltése).", "err");
     }
